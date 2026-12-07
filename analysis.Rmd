@@ -1,0 +1,1398 @@
+---
+title: "Data Science in Healthcare"
+author: "Pascal Ingold, Timon Reichmuth und Michael Nguyen"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    number_sections: true
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, comment = NA)
+library(dplyr)
+library(tidyverse)
+library(readr)
+library(stringi)
+library(DT)
+library(mgcv)
+library(randomForest)
+library(forecast)
+library(ggplot2)
+library(ggeffects)
+library(scales)
+library(lmtest)
+library(sandwich)
+library(lme4)
+library(fixest)
+library(scales)
+library(modelsummary)
+```
+
+# Data Preparation
+
+In diesem Schritt werden die Datensätze eingelesen und für die Analyse aufbereitet.
+Die Datei wird mit UTF-8-Encoding importiert, wobei „X“ als fehlender Wert (NA) definiert wird. Zeichenketten werden nicht als Faktoren gespeichert, um die Weiterverarbeitung zu erleichtern. Anschliessend erfolgt die Bereinigung
+
+## Data Function
+
+```{r data_preparation_Function, echo=TRUE, message=FALSE, warning=FALSE}
+
+# Datensatz einlesen
+data_functions <- read.csv(
+  "./Data/DSHC_Funktionen.csv",
+  fileEncoding = "UTF-8",
+  na.strings = "X",
+  stringsAsFactors = FALSE
+)
+
+data_functions <- data_functions %>%
+  select(-`Staatsangehörigkeit..Auswahl.`) %>%
+  filter(!grepl("<<", `Grossregion........Kanton....`)) %>%
+  rename_with(~ sub("^X", "", .), starts_with("X")) %>%
+  mutate(across(matches("^20"), as.integer)) %>%
+  mutate(
+    `Grossregion........Kanton....` =
+      sub("^-\\s*", "", `Grossregion........Kanton....`)
+  ) %>%
+  rename(Kanton = `Grossregion........Kanton....`) %>%
+  filter(Anzahl.Personen == "Internes Personal in Vollzeitäquivalenten") %>%
+  filter(grepl("^\\.\\.", Funktion)) %>%
+  mutate(Funktion = sub("^\\.\\.\\s*", "", Funktion)) %>%
+  mutate(
+    Funktion_Hauptkategorie = case_when(
+      Funktion %in% c(
+        "Chefärztin / Chefarzt",
+        "Leitende Ärztin / Leitender Arzt",
+        "Spitalärztin / Spitalarzt",
+        "Oberärztin / Oberarzt",
+        "Assistenzärztin / Assistenzarzt",
+        "Unterassistenzärztin / Unterassistenzarzt"
+      ) ~ "Ärzteschaft",
+
+      Funktion %in% c(
+        "Diplomierte Pflegefachperson mit Spezialisierung",
+        "Diplomierte Pflegefachperson",
+        "Pflegepersonal mit Abschluss auf Sekundarstufe II",
+        "Pflegepersonal auf Assistenzstufe",
+        "Sonstiges Pflegepersonal",
+        "Hebamme"
+      ) ~ "Pflegepersonal",
+
+      Funktion %in% c(
+        "Technische Operationsfachperson",
+        "Medizinisch - technische Radiologiefachperson",
+        "Biomedizinische Analytikerin / Analytiker",
+        "Rettungssanitäterin / Rettungssanitäter",
+        "Transportsanitäterin / Transportsanitäter",
+        "Akademisches Personal"
+      ) | grepl("^Medizinisch - technisches Personal mit Abschluss", Funktion) ~
+        "Medizinisch - technisches Personal",
+
+      Funktion %in% c(
+        "Physiotherapeutin / Physiotherapeut",
+        "Ergotherapeutin / Ergotherapeut",
+        "Ernährungsberaterin / Ernährungsberater",
+        "Logopädie (Orthophonistin / Orthophonist)",
+        "Aktivierungstherapeutin / Aktivierungstherapeut",
+        "Psychologin / Psychologe",
+        "Medizinische Masseurin / Medizinischer Masseur",
+        "Anderer Therapeut"
+      ) | grepl("^Medizinisch - therapeutisches Personal mit Abschluss", Funktion) ~
+        "Medizinisch - therapeutisches Personal",
+
+      Funktion == "Sozialdienste (Beratung und Unterstützung)" ~ "Sozialdienste",
+      Funktion == "Hausdienstpersonal" ~ "Hausdienstpersonal",
+      Funktion == "Technische Dienste" ~ "Technische Dienste",
+      Funktion == "Administrativpersonal" ~ "Administrativpersonal",
+      Funktion == "Externes medizinisches Personal" ~ "Externes medizinisches Personal",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  relocate(Funktion_Hauptkategorie, .after = Funktion) %>%
+  filter(grepl("^\\.\\.\\.\\.", Betriebstyp)) %>%
+  mutate(Betriebstyp = sub("^\\.\\.\\.\\.", "", Betriebstyp))
+
+#  Überblick der bereinigten Daten
+datatable(
+  data_functions,
+  filter = "top",
+  options = list(
+    scrollX = TRUE,
+    pageLength = 10
+  )
+)
+
+```
+
+### spalten Werte in Data Function {.tabset}
+
+#### Funktion
+
+```{r unique_values_function, echo=TRUE, results='asis'}
+values <- sort(unique(data_functions$Funktion))
+cat(paste(values, collapse = "<br>"))
+
+```
+
+#### Funktion Hauptkategorie
+
+```{r unique_values_function_hauptkategorie, echo=TRUE, results='asis'}
+values <- sort(unique(data_functions$Funktion_Hauptkategorie))
+cat(paste(values, collapse = "<br>"))
+
+```
+
+#### Betriebstyp
+
+```{r unique_values_Betriebstyp, echo=TRUE, results='asis'}
+values <- sort(unique(data_functions$Betriebstyp))
+cat(paste(values, collapse = "<br>"))
+```
+
+## Data Betten
+
+```{r data_preparation_betten, echo=TRUE, message=FALSE, warning=FALSE}
+
+# Datensatz einlesen
+data_betten <- read.csv(
+  "./Data/Dataset Betten NEU.csv",
+  fileEncoding = "UTF-8",
+  na.strings = "X",
+  stringsAsFactors = FALSE
+)
+
+
+# Datenbereinigung & Transformation
+data_betten <- data_betten %>%
+  
+  # Jahres-Spalten umbenennen (X2010 → 2010)
+  rename_with(~ sub("^X", "", .), starts_with("X")) %>%
+  
+  # Jahres-Spalten als Integer speichern
+  mutate(across(matches("^20"), as.integer)) %>%
+  
+  # Nur gewünschte Beobachtungseinheiten behalten
+  filter(Beobachtungseinheit %in% c(
+    "Anzahl Betten",
+    "Bettenbelegung in %",
+    "Anzahl Operationssäle",
+    "Anzahl Standorte - ambulant",
+    "Anzahl Standorte - stationär",
+    "Schnitt-Naht-Zeit (Stunden)"
+  )) %>%
+  
+  # Schweiz und fehlerhafte Werte entfernen
+  filter(!`Grossregion........Kanton....` %in% c("Schweiz", "#NAME?")) %>%
+  
+  # Nur Einträge mit << oder - behalten
+  filter(grepl("^<<|^-", `Grossregion........Kanton....`)) %>%
+  
+  # Präfixe entfernen
+  mutate(
+    `Grossregion........Kanton....` =
+      sub("^<<\\s*|^-\\s*", "", `Grossregion........Kanton....`)
+  ) %>%
+  
+  # Spalte umbenennen
+  rename(Kanton = `Grossregion........Kanton....`) %>%
+  
+  # Nur Unterkategorien in Betriebstyp (mit "....")
+  filter(grepl("^\\.\\.\\.\\.", Betriebstyp)) %>%
+  
+  # "...." entfernen
+  mutate(Betriebstyp = sub("^\\.\\.\\.\\.", "", Betriebstyp)) 
+
+
+datatable(
+  data_betten,
+  filter = "top",
+  options = list(
+    scrollX = TRUE,
+    pageLength = 10
+  )
+)
+```
+
+### spalten Werte in Data Betten {.tabset}
+
+#### Beobachtungseinheit
+
+```{r unique_values_Beobachtungseinheit, echo=TRUE, results='asis'}
+values <- sort(unique(data_betten$Beobachtungseinheit))
+cat(paste(values, collapse = "<br>"))
+```
+
+#### Betriebstyp
+
+```{r unique_values_Betriebstyp2, echo=TRUE, results='asis'}
+values <- sort(unique(data_betten$Betriebstyp))
+cat(paste(values, collapse = "<br>"))
+```
+
+## Data Fälle
+
+```{r data_preparation_faelle, echo=TRUE, message=FALSE, warning=FALSE}
+
+# Datensatz einlesen
+data_faelle <- read.csv(
+  "./Data/DSHC_Anz_Faelle_Patienten.csv",
+  fileEncoding = "UTF-8",
+  na.strings = "X",
+  stringsAsFactors = FALSE
+)
+
+# Datenbereinigung & Transformation
+data_faelle <- data_faelle %>%
+  
+  # Jahres-Spalten umbenennen (X2010 → 2010)
+  rename_with(~ sub("^X", "", .), starts_with("X")) %>%
+  
+  # Jahres-Spalten als Integer speichern
+  mutate(across(matches("^20"), as.integer)) %>%
+  
+    # Nur Kantone behalten (keine Grossregionen mit "<<")
+  filter(!grepl("<<", `Grossregion........Kanton....`)) %>%
+  
+  # "- " vor Kantonsnamen entfernen
+  mutate(
+    `Grossregion........Kanton....` =
+      sub("^-\\s*", "", `Grossregion........Kanton....`)
+  ) %>%
+  
+  # Spalte umbenennen
+  rename(Kanton = `Grossregion........Kanton....`) %>%
+
+ # Nur Unterkategorien in Betriebstyp (mit "....")
+  filter(grepl("^\\.\\.\\.\\.", Betriebstyp)) %>%
+  
+  # "...." entfernen
+  mutate(Betriebstyp = sub("^\\.\\.\\.\\.", "", Betriebstyp)) %>%
+  
+  # Jahre 2003–2009 entfernen
+  select(-all_of(as.character(2003:2009)))
+
+
+#  Überblick der bereinigten Daten
+datatable(
+  data_faelle,
+  filter = "top",
+  options = list(
+    scrollX = TRUE,
+    pageLength = 10
+  )
+)
+```
+
+### spalten Werte in Data Faelle {.tabset}
+
+#### Beobachtungseinheit
+
+```{r unique_values_Beobachtungseinheit2, echo=TRUE, results='asis'}
+values <- sort(unique(data_faelle$Beobachtungseinheit))
+cat(paste(values, collapse = "<br>"))
+```
+
+#### Betriebstyp
+
+```{r unique_values_Betriebstyp3, echo=TRUE, results='asis'}
+values <- sort(unique(data_faelle$Betriebstyp))
+cat(paste(values, collapse = "<br>"))
+```
+
+#### Altersklasse
+
+```{r unique_values_Altersklasse, echo=TRUE, results='asis'}
+values <- sort(unique(data_faelle$Altersklasse))
+cat(paste(values, collapse = "<br>"))
+```
+
+
+
+### Transformation ins Long-Format
+
+In diesem Schritt transformieren wir die Datensätze vom Wide-Format (Jahre als Spalten) ins Long-Format (eine Spalte für das Jahr, eine für den Wert). Dies ist die Voraussetzung für die Visualisierung mit ggplot2 und für Zeitreihenanalysen.
+
+```{r Transformation Long Format}
+# Fälle-Daten ins Long-Format
+data_faelle_long <- data_faelle %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "Anzahl_Faelle",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+
+# Betten-Daten ins Long-Format
+data_betten_long <- data_betten %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "Wert",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+
+# Personal-Daten ins Long-Format
+data_functions_long <- data_functions %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "FTE",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+```
+
+# Explorative Datenanalyse
+## Fallzahlenentwicklung (Ambulantisierungstrend)
+
+Hier betrachten wir die gesamtschweizerische Entwicklung der Fallzahlen. Wir aggregieren die Daten nach Jahr und Beobachtungseinheit (z.B. stationär vs. ambulant), um die Verschiebung der Behandlungsarten über die Zeit zu visualisieren.
+
+```{r Trend Ambulantisierung }
+# Aggregation der Fälle über die ganze Schweiz pro Jahr und Einheit
+trend_faelle <- data_faelle_long %>%
+  group_by(Jahr, Beobachtungseinheit) %>%
+  summarise(Total_Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop")
+
+# Liniendiagramm
+ggplot(trend_faelle, aes(x = Jahr, y = Total_Faelle, color = Beobachtungseinheit)) +
+  geom_line(size = 1.2) +
+  geom_point() +
+  theme_minimal() +
+  labs(
+    title = "Entwicklung der Fallzahlen in Schweizer Spitälern",
+    subtitle = "Vergleich zwischen ambulanten und stationären Behandlungen",
+    x = "Jahr",
+    y = "Anzahl Fälle",
+    color = "Fallart"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  theme(legend.position = "bottom")
+```
+
+
+Interpretation: Möglicher Fehler in Datenzählweise. Daher wohl der Sprung in 2016. 
+
+## Fallzahlen in den grössten Kantonen
+
+Um kantonale Unterschiede sichtbar zu machen, ohne das Diagramm zu überladen, filtern wir die Daten auf die zehn Kantone mit dem höchsten Gesamtfallaufkommen. So können wir kantonsspezifische Trends in der Ambulantisierung vergleichen.
+
+```{r Top 10 cantons}
+# Identifikation der Top 10 Kantone 
+top10_kantone <- data_faelle_long %>%
+  filter(Jahr == max(Jahr)) %>%
+  group_by(Kanton) %>%
+  summarise(Gesamt = sum(Anzahl_Faelle, na.rm = TRUE)) %>%
+  arrange(desc(Gesamt)) %>%
+  slice(1:10) %>%
+  pull(Kanton)
+
+# Daten für diese 10 Kantone filtern und aggregieren
+trend_kantone <- data_faelle_long %>%
+  filter(Kanton %in% top10_kantone) %>%
+  group_by(Jahr, Kanton, Beobachtungseinheit) %>%
+  summarise(Total_Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop")
+
+# Plot für die Top 10 Kantone
+ggplot(trend_kantone, aes(x = Jahr, y = Total_Faelle, color = Beobachtungseinheit)) +
+  geom_line(size = 1) +
+  theme_minimal() +
+  labs(
+    title = "Ambulantisierungstrend in den 10 grössten Kantonen",
+    x = "Jahr",
+    y = "Anzahl Fälle",
+    color = "Fallart"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  facet_wrap(~ Kanton, scales = "free_y") + 
+  theme(legend.position = "bottom")
+```
+
+Interpretation: Sprung ist auch in den Kantonalen Daten vorhanden. 
+
+
+## Entwicklung stationärer Fälle und ambulanter Patientenkontakte
+
+Die Grafik zeigt die Entwicklung der stationären Fälle sowie der ambulanten Patientenkontakte in Schweizer Spitälern seit 2016.
+
+Während die stationären Fälle über die Jahre relativ stabil bleiben und im Jahr 2020 einen deutlichen Rückgang zeigen, nehmen die ambulanten Patientenkontakte insgesamt stärker zu. Dies weist auf eine zunehmende Verlagerung von Behandlungen in den ambulanten Bereich hin.
+
+```{r Entwicklung amb und stat, echo=TRUE}
+# Daten filtern und aggregieren
+trend_faelle_auswahl <- data_faelle_long %>%
+  filter(
+    Beobachtungseinheit %in% c(
+      "Patientenkontakte ambulant",
+      "Stationäre Fälle"
+    ),
+    Jahr >= 2016
+  ) %>%
+  group_by(Jahr, Beobachtungseinheit) %>%
+  summarise(Total_Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Fallart = case_when(
+      Beobachtungseinheit == "Patientenkontakte ambulant" ~ "Ambulante Patientenkontakte",
+      Beobachtungseinheit == "Stationäre Fälle" ~ "Stationäre Fälle"
+    )
+  )
+
+# Daten ins Wide-Format umformen
+trend_faelle_breit <- trend_faelle_auswahl %>%
+  select(Jahr, Fallart, Total_Faelle) %>%
+  pivot_wider(names_from = Fallart, values_from = Total_Faelle)
+
+# Wertebereich der linken Achse (stationäre Fälle)
+linke_min <- min(trend_faelle_breit$`Stationäre Fälle`, na.rm = TRUE)
+linke_max <- max(trend_faelle_breit$`Stationäre Fälle`, na.rm = TRUE)
+
+# Wertebereich der rechten Achse (ambulante Patientenkontakte)
+rechte_min <- min(trend_faelle_breit$`Ambulante Patientenkontakte`, na.rm = TRUE)
+rechte_max <- max(trend_faelle_breit$`Ambulante Patientenkontakte`, na.rm = TRUE)
+
+# Ambulante Werte visuell auf denselben Bereich wie die stationären Fälle abbilden
+ziel_min <- linke_min
+ziel_max <- linke_max
+
+# Parameter für lineare Transformation
+a <- (ziel_max - ziel_min) / (rechte_max - rechte_min)
+b <- ziel_min - a * rechte_min
+
+# Plot
+ggplot(trend_faelle_breit, aes(x = Jahr)) +
+  
+  # Stationäre Fälle (linke Achse)
+  geom_line(aes(y = `Stationäre Fälle`, color = "Stationäre Fälle"), linewidth = 1.3) +
+  geom_point(aes(y = `Stationäre Fälle`, color = "Stationäre Fälle"), size = 2) +
+  
+  # Ambulante Patientenkontakte (transformiert auf linke Achse)
+  geom_line(
+    aes(y = a * `Ambulante Patientenkontakte` + b, color = "Ambulante Patientenkontakte"),
+    linewidth = 1.3
+  ) +
+  geom_point(
+    aes(y = a * `Ambulante Patientenkontakte` + b, color = "Ambulante Patientenkontakte"),
+    size = 2
+  ) +
+  
+  scale_y_continuous(
+    name = "Stationäre Fälle",
+    labels = scales::label_number(big.mark = ","),
+    sec.axis = sec_axis(
+      ~ (. - b) / a,
+      name = "Ambulante Patientenkontakte",
+      labels = scales::label_number(big.mark = ",")
+    )
+  ) +
+  
+  scale_x_continuous(breaks = seq(2016, max(trend_faelle_breit$Jahr), 1)) +
+  
+  scale_color_manual(values = c(
+    "Stationäre Fälle" = "steelblue",
+    "Ambulante Patientenkontakte" = "darkred"
+  )) +
+  
+  theme_minimal() +
+  labs(
+    title = "Stationäre Fälle vs. ambulante Patientenkontakte",
+    subtitle = "Schweizer Spitäler (2016–heute)",
+    x = "Jahr",
+    color = ""
+  ) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+ggsave(
+  "img/case_trend.png",
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+```
+
+Interpretation: ambulante Fälle haben zugenommen. Besonders ab Corona haben die ambulanten Fälle stärker zugelegt als die stationären. 
+
+## Entwicklung der Spitalkapazität und Bettenbelegung
+
+Die Grafik zeigt die Entwicklung der Anzahl Betten sowie der durchschnittlichen Bettenbelegung in Schweizer Spitälern über die Zeit.
+
+Während die Anzahl der Betten bis etwa 2016 deutlich zunimmt und danach leicht zurückgeht, bleibt die Bettenbelegung insgesamt auf einem relativ konstanten Niveau. Dies deutet darauf hin, dass sich die strukturelle Kapazität verändert hat, die Auslastung der vorhandenen Betten jedoch vergleichsweise stabil geblieben ist.
+```{r Evolution Personal per year and category, echo=TRUE}
+# Datensatz ins Long-Format umwandeln
+data_betten_long <- data_betten %>%
+  pivot_longer(
+    cols = matches("^20"),
+    names_to = "Jahr",
+    values_to = "Wert"
+  ) %>%
+  mutate(
+    Jahr = as.integer(Jahr),
+    Wert = as.numeric(Wert)
+  )
+
+# Gesamtzahl der Betten pro Jahr
+trend_betten <- data_betten_long %>%
+  filter(Beobachtungseinheit == "Anzahl Betten") %>%
+  group_by(Jahr) %>%
+  summarise(Betten = sum(Wert, na.rm = TRUE), .groups = "drop")
+
+# Durchschnittliche Bettenbelegung pro Jahr
+trend_belegung <- data_betten_long %>%
+  filter(Beobachtungseinheit == "Bettenbelegung in %") %>%
+  group_by(Jahr) %>%
+  summarise(Belegung = mean(Wert, na.rm = TRUE), .groups = "drop")
+
+# Datensätze zusammenführen
+trend_kombiniert <- left_join(trend_betten, trend_belegung, by = "Jahr")
+
+# Skalierungsfaktor: 100 % Belegung entspricht der maximalen Anzahl Betten
+skalierungsfaktor <- max(trend_kombiniert$Betten, na.rm = TRUE) / 100
+
+# Plot
+ggplot(trend_kombiniert, aes(x = Jahr)) +
+  
+  # Anzahl Betten
+  geom_line(aes(y = Betten, color = "Anzahl Betten"), linewidth = 1.3) +
+  geom_point(aes(y = Betten, color = "Anzahl Betten"), size = 2) +
+  
+  # Bettenbelegung als Fläche
+  geom_area(
+    aes(y = Belegung * skalierungsfaktor, fill = "Bettenbelegung (%)"),
+    alpha = 0.3
+  ) +
+  
+  scale_y_continuous(
+    name = "Anzahl Betten",
+    labels = scales::comma,
+    sec.axis = sec_axis(
+      ~ . / skalierungsfaktor,
+      name = "Bettenbelegung (%)",
+      breaks = seq(0, 100, 10)
+    )
+  ) +
+  
+  scale_color_manual(values = c("Anzahl Betten" = "steelblue")) +
+  scale_fill_manual(values = c("Bettenbelegung (%)" = "darkred")) +
+  
+  theme_minimal() +
+  labs(
+    title = "Spitalkapazität und Bettenbelegung in der Schweiz",
+    subtitle = "Vergleich von Anzahl Betten und Auslastung",
+    x = "Jahr",
+    color = "",
+    fill = ""
+  ) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+ggsave(
+  "img/bed_trend.png",
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+```
+
+Interpretation: Bettenzahl hat abgenommen in den letzten Jahren, die Bettenbelegung blieb konstant. 
+
+## Entwicklung des Spitalpersonals
+
+Die Grafik zeigt die Entwicklung des Spitalpersonals in der Schweiz gemessen in Vollzeitäquivalenten (FTE) nach verschiedenen Personalkategorien.
+
+Besonders das Pflegepersonal, die Ärzteschaft sowie das Administrativpersonal weisen über die Zeit einen deutlichen Anstieg auf. Andere Personalkategorien entwickeln sich vergleichsweise stabil und auf einem tieferen Niveau. Insgesamt deutet dies auf eine wachsende Nachfrage nach Gesundheitsleistungen sowie einen steigenden organisatorischen Aufwand im Spitalbetrieb hin.
+
+```{r Entwicklung des Spitalpersonal, echo=TRUE}
+
+data_functions_long <- data_functions %>%
+  pivot_longer(
+    cols = matches("^20"),
+    names_to = "Jahr",
+    values_to = "FTE"
+  ) %>%
+  mutate(
+    Jahr = as.integer(Jahr),
+    FTE = as.numeric(FTE)
+  )
+
+# Aggregation über die gesamte Schweiz pro Jahr und Hauptkategorie
+trend_personal <- data_functions_long %>%
+  filter(!is.na(Funktion_Hauptkategorie)) %>%
+  group_by(Jahr, Funktion_Hauptkategorie) %>%
+  summarise(Total_FTE = sum(FTE, na.rm = TRUE), .groups = "drop")
+
+# Liniendiagramm
+ggplot(trend_personal, aes(x = Jahr, y = Total_FTE, color = Funktion_Hauptkategorie)) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 2) +
+  theme_minimal() +
+  labs(
+    title = "Entwicklung des Spitalpersonals in der Schweiz",
+    subtitle = "Vollzeitäquivalente (FTE) nach Personalkategorie",
+    x = "Jahr",
+    y = "Anzahl FTE",
+    color = "Personalkategorie"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(
+  "img/personal_trend.png",
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+```
+
+Interpretation: keine klaren Unterschiede in den Verläufen der verschiedenen Linien erkennbar. 
+
+```{r Transformation Long Format two, echo=TRUE}
+# Fälle-Daten ins Long-Format
+data_faelle_long <- data_faelle %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "Anzahl_Faelle",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+
+# Betten-Daten ins Long-Format
+data_betten_long <- data_betten %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "Wert",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+
+# Personal-Daten ins Long-Format
+data_functions_long <- data_functions %>%
+  pivot_longer(
+    cols = matches("^20"), 
+    names_to = "Jahr", 
+    values_to = "FTE",
+    values_drop_na = TRUE
+  ) %>%
+  mutate(Jahr = as.integer(Jahr))
+```
+
+## Entwicklung von Fallzahlen und Personalstruktur in den Top-10-Kantonen
+Für die zehn Kantone mit den höchsten Fallzahlen wurden die wichtigsten Fallindikatoren sowie der Personalbestand in Vollzeitäquivalenten (FTE) ab 2016 aggregiert und tabellarisch dargestellt. Die Ergebnisse zeigen, dass insbesondere die ambulanten Leistungen über die Zeit deutlich zunehmen, während die stationären Fälle relativ stabil bleiben. Parallel dazu steigt der Personalbestand in mehreren Kategorien leicht an, insbesondere beim Pflegepersonal und bei der Ärzteschaft. Dies deutet darauf hin, dass eine zunehmende Ambulantisierung eher mit einer Anpassung der Personalstruktur als mit einem generellen Personalrückgang verbunden ist.
+
+```{r fig.width=16, fig.height=20, echo=TRUE}
+
+#Falldaten vorbereiten
+
+trend_faelle <- data_faelle_long %>%
+  filter(
+    Kanton %in% top10_kantone,
+    Jahr >= 2016,
+    Beobachtungseinheit %in% c(
+      "Stationäre Patienten",
+      "Ambulante Patienten",
+      "Patientenkontakte ambulant",
+      "Stationäre Fälle"
+    )
+  ) %>%
+  group_by(Kanton, Kategorie = Beobachtungseinheit, Jahr) %>%
+  summarise(Wert = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop")
+
+#Personaldaten vorbereiten
+
+trend_personal <- data_functions_long %>%
+  filter(
+    Kanton %in% top10_kantone,
+    Jahr >= 2016,
+    !is.na(Funktion_Hauptkategorie)
+  ) %>%
+  group_by(Kanton, Kategorie = Funktion_Hauptkategorie, Jahr) %>%
+  summarise(Wert = sum(FTE, na.rm = TRUE), .groups = "drop")
+
+# Alles zusammenführen
+
+trend_kombiniert <- bind_rows(trend_faelle, trend_personal)
+
+# Tabelle pro Kanton erstellen
+tabellen_kantone <- trend_kombiniert %>%
+  arrange(Kanton, Kategorie, Jahr) %>%
+  group_split(Kanton) %>%
+  setNames(unique(trend_kombiniert$Kanton)) %>%
+  lapply(function(df) {
+    
+    kategorien_reihenfolge <- c(
+      "Stationäre Patienten",
+      "Ambulante Patienten",
+      "Patientenkontakte ambulant",
+      "Stationäre Fälle",
+      sort(setdiff(
+        unique(df$Kategorie),
+        c(
+          "Stationäre Patienten",
+          "Ambulante Patienten",
+          "Patientenkontakte ambulant",
+          "Stationäre Fälle"
+        )
+      ))
+    )
+    
+    df %>%
+      select(-Kanton) %>%
+      pivot_wider(
+        names_from = Jahr,
+        values_from = Wert
+      ) %>%
+      arrange(match(Kategorie, kategorien_reihenfolge))
+  })
+
+#alle Tabellen anzeigen
+for (k in names(tabellen_kantone)) {
+  cat("\n\n============================\n")
+  cat("Kanton:", k, "\n")
+  cat("============================\n")
+  print(tabellen_kantone[[k]])
+}
+```
+
+Interpretation: Die Daten zeigen einen klaren Trend hin zu mehr ambulanten Behandlungen und steigenden Patientenkontakten in den meisten Kantonen, während stationäre Fälle weitgehend stabil bleiben. Gleichzeitig ist die Datenlage teilweise unvollständig (z. B. fehlende Personaldaten in einzelnen Kantonen oder Jahren), was die Vergleichbarkeit einschränkt.
+
+
+
+## Deep-Dive Personalentwicklung  Kanton Bern
+
+Hier betrachten wir exemplarisch den Kanton Bern im Detail, da die Daten hier vollständig sind. Wir analysieren, wie sich die Vollzeitäquivalente (FTE) der Ärzteschaft und des Pflegepersonals über die Jahre auf die verschiedenen Betriebstypen verteilt haben.
+
+```{r}
+# Daten filtern für Bern und die beiden Haupt-Personalkategorien
+personal_bern <- data_functions_long %>%
+  filter(
+    grepl("Bern", Kanton, ignore.case = TRUE), # Sucht nach Bern im Kantonsnamen
+    Funktion_Hauptkategorie %in% c("Ärzteschaft", "Pflegepersonal")
+  ) %>%
+  group_by(Jahr, Betriebstyp, Funktion_Hauptkategorie) %>%
+  summarise(Total_FTE = sum(FTE, na.rm = TRUE), .groups = "drop")
+
+# Stacked Bar Chart oder Liniendiagramm
+ggplot(personal_bern, aes(x = Jahr, y = Total_FTE, fill = Funktion_Hauptkategorie)) +
+  geom_area(alpha = 0.8) +
+  theme_minimal() +
+  labs(
+    title = "Personalentwicklung (FTE) im Kanton Bern",
+    subtitle = "Aufgeteilt nach Betriebstyp und Hauptfunktionen",
+    x = "Jahr",
+    y = "Vollzeitäquivalente (FTE)",
+    fill = "Personalkategorie"
+  ) +
+  facet_wrap(~ Betriebstyp, scales = "free_y") +
+  theme(legend.position = "bottom")
+```
+
+Interpretation: Reha und Zentrumsversorgung sind angestiegen, Grundversorgung ist gesunken. 
+
+# Statistische Überprüfung der Hypothesen
+
+In diesem Abschnitt werden die drei aufgestellten Hypothesen mithilfe statistischer Methoden überprüft und analysiert.
+
+## Hypothese 1: Ambulantisierung vs. Gesamtpersonal
+
+### Vorbereitung für die Modellierung: Data Merging
+
+Um Treiber-Analysen durchzuführen, müssen wir die isolierten Datensätze (Fälle und Personal) zusammenführen. Wir transformieren die Zielvariablen (z.B. Stationäre/Ambulante Fälle und Pflege-FTEs) in separate Spalten, sodass jede Zeile einen Kanton, einen Betriebstyp und ein Jahr repräsentiert.
+
+```{r}
+# 1. Fallzahlen pro Kanton, Jahr und Betriebstyp aggregieren und ins Wide-Format bringen
+faelle_features <- data_faelle_long %>%
+  group_by(Jahr, Kanton, Betriebstyp, Beobachtungseinheit) %>%
+  summarise(Total_Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(
+    names_from = Beobachtungseinheit, 
+    values_from = Total_Faelle,
+    values_fill = 0
+  ) %>%
+  # Namen bereinigen für einfache Formeln im Modell (Leerzeichen ersetzen)
+  rename_with(~ make.names(.), everything())
+
+# 2. Personalzahlen (FTE) aggregieren und ins Wide-Format bringen
+personal_features <- data_functions_long %>%
+  filter(!is.na(Funktion_Hauptkategorie)) %>%
+  group_by(Jahr, Kanton, Betriebstyp, Funktion_Hauptkategorie) %>%
+  summarise(Total_FTE = sum(FTE, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(
+    names_from = Funktion_Hauptkategorie, 
+    values_from = Total_FTE,
+    values_fill = 0
+  ) %>%
+  rename_with(~ make.names(.), everything())
+
+# 3. Datensätze zusammenführen (Inner Join)
+model_data <- inner_join(
+  faelle_features, 
+  personal_features, 
+  by = c("Jahr", "Kanton", "Betriebstyp")
+)
+
+# Einen Blick auf die modellierbaren Daten werfen
+datatable(head(model_data, 10), options = list(scrollX = TRUE))
+
+
+
+# Berechnung des ambulanten Anteils pro Kanton und Jahr
+faelle_kanton <- data_faelle_long %>%
+  filter(Beobachtungseinheit %in% c("Stationäre Fälle", "Patientenkontakte ambulant")) %>%
+  group_by(Jahr, Kanton, Beobachtungseinheit) %>%
+  summarise(Total_Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = Beobachtungseinheit, values_from = Total_Faelle, values_fill = 0) %>%
+  rename(Ambulant = `Patientenkontakte ambulant`, Stationaer = `Stationäre Fälle`) %>%
+  mutate(
+    Total_Faelle = Ambulant + Stationaer,
+    Anteil_Ambulant = Ambulant / Total_Faelle
+  ) %>%
+  filter(Total_Faelle > 0)
+
+```
+
+Um die Zusammenhänge zwischen Fallzahlen und Personalbestand vertieft zu analysieren, wurden zusätzlich Generalized Linear Models (GLM) mit Gamma-Verteilung und Log-Link-Funktion eingesetzt. Diese Modellwahl ist geeignet, da die Personalzahlen (FTE) ausschliesslich positive Werte annehmen und typischerweise rechtsschief verteilt sind. Der Log-Link stellt zudem sicher, dass die Effekte multiplikativ interpretiert werden können und keine unrealistischen negativen Vorhersagen entstehen.
+
+Die Modelle wurden getrennt für drei Personalkategorien geschätzt:
+- Pflegepersonal  
+- Ärzteschaft  
+- Administrativpersonal  
+
+Als erklärende Variablen wurden stationäre Fälle, ambulante Patientenkontakte, das Jahr sowie der Betriebstyp berücksichtigt.
+
+### GLM Modelle 
+
+**Pflegepersonal**
+```{r, echo=TRUE}
+# GLM fitten
+model_data <- model_data %>%
+  mutate(Betriebstyp = as.factor(Betriebstyp)) %>%
+  mutate(Betriebstyp = relevel(Betriebstyp, ref = "Grundversorgung"))
+
+glm_model_pflege <- glm(
+  Pflegepersonal ~ Stationäre.Fälle + Patientenkontakte.ambulant + Jahr + Betriebstyp, 
+  data = model_data %>% filter(Pflegepersonal > 0), 
+  family = Gamma(link = "log") 
+)
+
+# Zusammenfassung des GLMs
+summary(glm_model_pflege)
+
+
+```
+
+**Ärzteschaft**
+```{r, echo=TRUE}
+# GLM fitten: Zielvariable Ärzteschaft
+glm_model_aerzte <- glm(
+  Ärzteschaft ~ Stationäre.Fälle + Patientenkontakte.ambulant + Jahr + Betriebstyp, 
+  # Filtere exakte Nullen heraus, damit die Gamma-Verteilung funktioniert
+  data = model_data %>% filter(Ärzteschaft > 0), 
+  family = Gamma(link = "log") 
+)
+
+# Zusammenfassung des Modells
+summary(glm_model_aerzte)
+```
+
+**Administrativpersonal**
+```{r, echo=TRUE}
+# GLM fitten: Zielvariable Administrativpersonal
+glm_model_admin <- glm(
+  Administrativpersonal ~ Stationäre.Fälle + Patientenkontakte.ambulant + Jahr + Betriebstyp, 
+  # Filtere exakte Nullen heraus, damit die Gamma-Verteilung funktioniert
+  data = model_data %>% filter(Administrativpersonal > 0), 
+  family = Gamma(link = "log") 
+)
+
+# Zusammenfassung des Modells
+summary(glm_model_admin)
+
+```
+
+
+```{r, echo=TRUE}
+
+models <- list(
+  "Pflegepersonal" = glm_model_pflege,
+  "Ärzteschaft"    = glm_model_aerzte,
+  "Administrativpersonal" = glm_model_admin
+)
+#erstellen der R^2-Messwerte
+
+
+# Devianz des aktuellen Modells Pflege
+dev_mod <- deviance(glm_model_pflege)
+
+# Devianz des Nullmodells (nur Intercept)
+dev_null <- glm_model_pflege$null.deviance
+
+# Berechnung
+r2_devianz_pflege <- 1 - (dev_mod / dev_null)
+
+
+# Devianz des aktuellen Modells Ärzte
+dev_mod <- deviance(glm_model_aerzte)
+
+# Devianz des Nullmodells (nur Intercept)
+dev_null <- glm_model_aerzte$null.deviance
+
+# Berechnung
+r2_devianz_aerzte <- 1 - (dev_mod / dev_null)
+
+
+
+
+# Devianz des aktuellen Modells Admininstrativpersonal
+dev_mod <- deviance(glm_model_admin)
+
+# Devianz des Nullmodells (nur Intercept)
+dev_null <- glm_model_admin$null.deviance
+
+# Berechnung
+r2_devianz_admin <- 1 - (dev_mod / dev_null)
+
+
+r2_dataframe <- data.frame("erklärte Devianz", r2_devianz_pflege, r2_devianz_aerzte, r2_devianz_admin )
+
+
+
+y <- glm_model_pflege$y
+yhat <- predict(glm_model_pflege, type = "response")
+rmse_log_pflege <- sqrt(mean((log(y) - log(yhat))^2))
+
+y <- glm_model_aerzte$y
+yhat <- predict(glm_model_aerzte, type = "response")
+rmse_log_aerzte <-sqrt(mean((log(y) - log(yhat))^2))
+  
+y <- glm_model_admin$y
+yhat <- predict(glm_model_admin, type = "response")
+rmse_log_admin <- sqrt(mean((log(y) - log(yhat))^2)) 
+
+
+addon_table <- data.frame(c("RMSE-log","erklärte Devianz"), 
+                          c(rmse_log_pflege, r2_devianz_pflege), 
+                          c(rmse_log_aerzte,r2_devianz_aerzte), 
+                          c(rmse_log_admin, r2_devianz_admin))
+
+print(addon_table)
+
+
+
+# Tabelle erstellen und als png herausgeben
+modelsummary(models,
+             output = "img/model_summary.png",
+             exponentiate = TRUE,      # WICHTIG: Wandelt log-Koeffizienten in Incidence Rate Ratios (IRR) um
+             stars = TRUE,             # Fügt die Signifikanzsterne hinzu (wie bei etable)
+             statistic = "p.value",  # Zeigt Standardfehler in Klammern unter dem Koeffizienten
+             gof_omit = "Log.Lik|AIC|BIC|F", # Optional: Statistiken unten in der Tabelle anpassen
+             title = "Vergleich der Personalressourcen (Gamma-GLM mit Log-Link)",
+             add_rows = addon_table)
+
+#tabelle nicht mehr als png ausgeben. 
+
+modelsummary(models,
+             exponentiate = TRUE,      # WICHTIG: Wandelt log-Koeffizienten in Incidence Rate Ratios (IRR) um
+             stars = TRUE,             # Fügt die Signifikanzsterne hinzu (wie bei etable)
+             statistic = "p.value",  # Zeigt Standardfehler in Klammern unter dem Koeffizienten
+             gof_omit = "Log.Lik|AIC|BIC|F", # Optional: Statistiken unten in der Tabelle anpassen
+             title = "Vergleich der Personalressourcen (Gamma-GLM mit Log-Link)",
+             add_rows = addon_table)
+
+
+
+
+```
+
+
+```{r, echo=TRUE}
+# Vorhersage für Stationäre Fälle, aufgeteilt nach Betriebstyp
+
+plot_data <- ggpredict(glm_model_pflege, terms = "Stationäre.Fälle")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Pflegepersonal > 0), aes(x = Stationäre.Fälle, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von Stationären Fällen auf Pflegepersonal (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+
+
+plot_data <- ggpredict(glm_model_pflege, terms = "Patientenkontakte.ambulant")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Pflegepersonal > 0), aes(x = Patientenkontakte.ambulant, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von ambulanten Patientenkontakte auf Pflegepersonal (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+```
+
+```{r visualisierung glm Ärzte}
+
+plot_data <- ggpredict(glm_model_aerzte, terms = "Stationäre.Fälle")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Ärzteschaft > 0), aes(x = Stationäre.Fälle, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von Stationären Fällen auf die Ärzteschaft (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+
+
+plot_data <- ggpredict(glm_model_aerzte, terms = "Patientenkontakte.ambulant")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Ärzteschaft > 0), aes(x = Patientenkontakte.ambulant, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von ambulanten Patientenkontakte auf die Ärzteschaft (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+
+```
+```{r}
+plot_data <- ggpredict(glm_model_admin, terms = "Stationäre.Fälle")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Administrativpersonal > 0), aes(x = Stationäre.Fälle, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von Stationären Fällen auf Administrationspersonal (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+
+
+plot_data <- ggpredict(glm_model_admin, terms = "Patientenkontakte.ambulant")
+
+plot(plot_data) +
+  geom_point(data = model_data %>% filter(Administrativpersonal > 0), aes(x = Patientenkontakte.ambulant, y = Pflegepersonal), alpha = 0.3) + # Rohdaten dazu
+  labs(
+    title = "Effekt von ambulanten Patientenkontakte auf Administrationspersonal (kontrolliert)",
+    subtitle = "Basierend auf Gamma-GLM mit Log-Link. Andere Variablen wurden konstant gehalten."
+  )
+
+```
+
+#### Interpretation Hypothese 1 - GLM:
+**Erwartung:**  
+Es wurde erwartet, dass eine zunehmende Ambulantisierung zu einem geringeren Personalbestand führt, da ambulante Leistungen als weniger ressourcenintensiv gelten.
+
+**Ergebnis:**  
+Die Ergebnisse der Gamma-GLM zeigen keinen negativen Zusammenhang zwischen Ambulantisierung und Personalbestand. Sowohl stationäre Fälle als auch ambulante Patientenkontakte haben einen signifikant positiven Einfluss auf alle untersuchten Personalgruppen (Pflegepersonal, Ärzteschaft und Administrativpersonal).  
+
+Der Effekt der stationären Fälle ist dabei stärker als jener der ambulanten Kontakte. Das Jahr zeigt keinen signifikanten Einfluss, was darauf hindeutet, dass die Personalentwicklung primär durch die Fallzahlen erklärt wird.  
+
+**Fazit:**  
+Obwohl das Modell einen positiven Effekt zeigt (mehr Volumen = mehr Personal), wird die Hypothese bestätigt, da die Steigung für ambulante Fälle flacher ist als für stationäre. Ein Ersatz von stationären durch ambulante Fälle bei konstantem Gesamtvolumen würde somit den Personalbedarf senken.
+
+
+
+## Hypothese 2: Ambulantisierung vs. Anteil Fachkräfte
+Beschreibung: Die zweite Hypothese lautet: „Je höher der Anteil ambulanter Eingriffe in einem Kanton, desto höher ist der Anteil an spezialisierten Fachkräften in diesem Kanton.“
+
+Dazu definieren wir das medizinische Kernpersonal (Ärzteschaft, Pflegepersonal sowie medizinisch-technisches und medizinisch-therapeutisches Personal) als „spezialisierte Fachkräfte“ und berechnen deren relativen Anteil an den Gesamt-FTE im Kanton. Das Regressionsmodell testet dann, ob sich das Personalprofil durch die Ambulantisierung messbar hin zu spezialisierten Fachkräften verschiebt.
+
+```{r, echo=TRUE}
+# Spezialisiertes Fachpersonal definieren (Kernbereiche der Medizin)
+spezialisierte_funktionen <- c(
+  "Ärzteschaft", "Pflegepersonal", 
+  "Medizinisch - technisches Personal", "Medizinisch - therapeutisches Personal"
+)
+
+# Anteil des spezialisierten Personals pro Kanton und Jahr berechnen
+personal_spezialisiert <- data_functions_long %>%
+  group_by(Jahr, Kanton) %>%
+  summarise(
+    Total_FTE = sum(FTE, na.rm = TRUE),
+    Spezialisiert_FTE = sum(FTE[Funktion_Hauptkategorie %in% spezialisierte_funktionen], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Anteil_Spezialisiert = Spezialisiert_FTE / Total_FTE) %>%
+  filter(Total_FTE > 0)
+
+# Zusammenführen mit den Fallzahlen aus Hypothese 1
+hyp2_data <- inner_join(faelle_kanton, personal_spezialisiert, by = c("Jahr", "Kanton"))
+
+# Statistische Analyse: Lineares Regressionsmodell
+# Testet den Einfluss des ambulanten Anteils auf den relativen Fachkräfteanteil
+model_hyp2 <- glm(
+  Anteil_Spezialisiert ~ Anteil_Ambulant + Jahr + factor(Kanton), 
+  data = hyp2_data,
+  family = binomial(link = "logit") # <-- Korrekte Verteilung für Anteile [0,1]
+)
+
+robust_hyp2 <- coeftest(model_hyp2, vcov = vcovCL, cluster = ~Kanton)
+
+print(summary(model_hyp2))
+
+# Visualisierung zur Hypothese 2
+ggplot(hyp2_data, aes(x = Anteil_Ambulant, y = Anteil_Spezialisiert)) +
+  geom_point(alpha = 0.6, color = "#2980b9") +
+  geom_smooth(method = "glm", color = "#e74c3c", se = TRUE) +
+  theme_minimal(base_size = 14) +
+  labs(
+    title = "Hypothese 2: Ambulanter Anteil vs. Anteil spezialisierter Fachkräfte",
+    subtitle = "Steigt der Fachkräfteanteil mit zunehmender Ambulantisierung?",
+    x = "Anteil ambulanter Fälle (Patientenkontakte)",
+    y = "Anteil spezialisierter Fachkräfte (% der FTE)"
+  ) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 0.1))
+```
+
+### Interpretation Resultate Hypothese 2
+**Erwartung:**
+Ein höherer ambulanter Fallanteil führt zu einem höheren relativen Anteil an spezialisierten Fachkräften (Ärzte, Pflege, med.-tech. Personal) am Gesamtpersonal (Verschiebung des Skill- und Grade-Mix).
+
+**Ergebnis:**
+Das logistische Regressionsmodell ergibt keine Signifikanzen. Daher kann auf eine Interpretation verzichtet werden. 
+
+**Fazit:** 
+Auch diese Hypothese kann auf aggregierter Kantonsebene nicht bestätigt werden. Der relative Anteil spezialisierter Fachkräfte am Spitalpersonal scheint unabhängig von der reinen Ambulantisierungsquote des jeweiligen Kantons zu sein.
+
+
+## Hypothese 3: Ambulantisierung vs. Bettenauslastung
+Beschreibung: Die dritte Hypothese postuliert: „Je höher der Anteil ambulanter Eingriffe in einem Kanton, desto niedriger ist die Bettenauslastung in den Spitälern dieses Kantons.“
+Um dies zu eruieren, filtern wir die Kennzahl „Bettenbelegung in %“ aus den Bettendaten und berechnen den kantonalen Jahresdurchschnitt. Mittels Regressionsanalyse wird dann statistisch überprüft, ob ein höherer ambulanter Fallanteil signifikant mit einer tieferen prozentualen Auslastung der stationären Betten-Infrastruktur korreliert.
+
+```{r, echo=TRUE}
+# Durchschnittliche Bettenbelegung pro Kanton und Jahr berechnen
+betten_kanton <- data_betten_long %>%
+  filter(Beobachtungseinheit == "Bettenbelegung in %") %>%
+  group_by(Jahr, Kanton) %>%
+  summarise(Bettenbelegung_Avg = mean(Wert, na.rm = TRUE), .groups = "drop") %>%
+  filter(!is.na(Bettenbelegung_Avg))
+
+# Zusammenführen mit den Fallzahlen aus Hypothese 1
+hyp3_data <- inner_join(faelle_kanton, betten_kanton, by = c("Jahr", "Kanton"))
+hyp3_data <- subset(hyp3_data, Bettenbelegung_Avg <= 100 & Bettenbelegung_Avg >= 0)
+
+# Statistische Analyse: Lineares Regressionsmodell
+# Testet den Einfluss des ambulanten Anteils auf die Bettenbelegung
+model_hyp3 <- glm((Bettenbelegung_Avg/100) ~ Anteil_Ambulant + Jahr + factor(Kanton), 
+                  family = binomial(link = "logit"),
+                  data = hyp3_data)
+print(summary(model_hyp3))
+robust_hyp3 <- coeftest(model_hyp3, vcov = vcovCL, cluster = ~Kanton)
+#print(robust_hyp3)
+
+# Visualisierung zur Hypothese 3
+ggplot(hyp3_data, aes(x = Anteil_Ambulant, y = Bettenbelegung_Avg)) +
+  geom_point(alpha = 0.6, color = "#27ae60") +
+  geom_smooth(method = "glm", color = "#e74c3c", se = TRUE) +
+  theme_minimal(base_size = 14) +
+  labs(
+    title = "Hypothese 3: Ambulanter Anteil vs. Bettenbelegung",
+    subtitle = "Führt eine höhere Ambulantisierung zu einer geringeren Bettenauslastung?",
+    x = "Anteil ambulanter Fälle (Patientenkontakte)",
+    y = "Durchschnittliche Bettenbelegung (%)"
+  ) +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1))
+```
+
+### Interpretation Resultate Hypothese 3:
+
+**Erwartung:**
+Ein höherer ambulanter Fallanteil führt zu einer niedrigeren prozentualen Bettenauslastung in den Spitälern, da Patienten das Spital am selben Tag wieder verlassen.
+
+**Ergebnis:**
+Ambulantisierung hat einen p-Wert von >0.05, entsprechend keine Relevanz der Estimates. 
+
+**Fazit:** 
+Die Hypothese wird durch die Daten nicht gestützt. Kantone mit einer voranschreitenden Ambulantisierung verzeichnen nicht systematisch eine tiefere Bettenbelegung. 
+
+
+## Predictive Analytics: Forecasting bis 2030
+
+```{r, echo=TRUE}
+# 1. Daten aggregieren (Gesamtschweizerische FTE für Pflege und Ärzte)
+# Wir nutzen den bereits bereinigten Datensatz data_functions_long
+ts_data <- data_functions_long %>%
+  filter(Funktion_Hauptkategorie %in% c("Ärzteschaft", "Pflegepersonal")) %>%
+  group_by(Jahr, Funktion_Hauptkategorie) %>%
+  summarise(Total_FTE = sum(FTE, na.rm = TRUE), .groups = "drop")
+
+# 2. Leere Liste für die Prognose-Ergebnisse
+forecast_results <- list()
+
+# 3. ARIMA-Modelle trainieren und Prognosen bis 2030 berechnen
+for(kategorie in c("Ärzteschaft", "Pflegepersonal")) {
+  
+  # Daten für die jeweilige Kategorie filtern
+  temp_data <- ts_data %>% filter(Funktion_Hauptkategorie == kategorie)
+  
+  # Als Zeitreihen-Objekt (ts) definieren
+  start_jahr <- min(temp_data$Jahr)
+  ts_obj <- ts(temp_data$Total_FTE, start = start_jahr, frequency = 1)
+  
+  # Auto-ARIMA Modell fitten (findet automatisch den besten Trend)
+  fit <- auto.arima(ts_obj)
+  
+  # Prognose-Horizont berechnen (bis 2030)
+  h_jahre <- 2030 - max(temp_data$Jahr)
+  fc <- forecast(fit, h = h_jahre)
+  
+  # Resultate in einen sauberen Dataframe für ggplot2 umwandeln
+  forecast_df <- data.frame(
+    Jahr = as.numeric(time(fc$mean)),
+    Total_FTE = as.numeric(fc$mean),
+    Lower_95 = as.numeric(fc$lower[,2]), # Untere Grenze 95% Konfidenzintervall
+    Upper_95 = as.numeric(fc$upper[,2]), # Obere Grenze 95% Konfidenzintervall
+    Funktion_Hauptkategorie = kategorie,
+    Typ = "Prognose"
+  )
+  
+  forecast_results[[kategorie]] <- forecast_df
+}
+
+# 4. Historie und Prognose zusammenführen
+forecast_all <- bind_rows(forecast_results)
+
+# Historischen Daten das Label und leere Konfidenzintervalle geben
+ts_data <- ts_data %>% 
+  mutate(Typ = "Historisch", Lower_95 = NA, Upper_95 = NA)
+
+# Alles in einen finalen Plot-Dataframe packen
+plot_data <- bind_rows(ts_data, forecast_all)
+
+# 5. Visualisierung: Historie vs. Zukunftstrend
+ggplot(plot_data, aes(x = Jahr, y = Total_FTE, color = Funktion_Hauptkategorie, fill = Funktion_Hauptkategorie)) +
+  # Schattierter Bereich für das Konfidenzintervall der Prognose
+  geom_ribbon(data = filter(plot_data, Typ == "Prognose"), 
+              aes(ymin = Lower_95, ymax = Upper_95), alpha = 0.2, color = NA) +
+  # Linien zeichnen (Historisch = durchgezogen, Prognose = gestrichelt)
+  geom_line(aes(linetype = Typ), size = 1.2) +
+  geom_point(data = filter(plot_data, Typ == "Historisch"), size = 2) +
+  theme_minimal(base_size = 14) +
+  scale_linetype_manual(values = c("Historisch" = "solid", "Prognose" = "dashed")) +
+  scale_color_manual(values = c("Ärzteschaft" = "#2c3e50", "Pflegepersonal" = "#e74c3c")) +
+  scale_fill_manual(values = c("Ärzteschaft" = "#2c3e50", "Pflegepersonal" = "#e74c3c")) +
+  labs(
+    title = "Predictive Analytics: Personalbedarf bis 2030",
+    subtitle = "ARIMA-Prognose: Wo stehen wir 2030, wenn der aktuelle Trend anhält?",
+    x = "Jahr",
+    y = "Vollzeitäquivalente (FTE)",
+    color = "Personalkategorie",
+    fill = "Personalkategorie",
+    linetype = "Datenart"
+  ) +
+  scale_y_continuous(labels = scales::comma) +
+  scale_x_continuous(breaks = seq(min(plot_data$Jahr), 2030, by = 2)) +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+Interpretation: Mit den bestehenden Daten lässt sich ein ARIMA-Modell rechnen, welches weiterhin einen Anstieg an Vollzeitäquivalenten prognostiziert. Ein Schock durch die Einführung von Tardoc 2026 darf erwartet werden, weshalb die Robustheit dieser Prognose angezweifelt werden muss. 
+
+# Anhang
+
+## Versuch Hypothese 1 mit einem linearen Modell zu errechnen. 
+
+```{r, echo=TRUE}
+
+ambulantisierung <- data_faelle_long %>%
+  filter(Beobachtungseinheit %in% c("Stationäre Fälle", "Patientenkontakte ambulant")) %>%
+  group_by(Kanton, Jahr, Beobachtungseinheit) %>%
+  summarise(Faelle = sum(Anzahl_Faelle, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(
+    names_from = Beobachtungseinheit,
+    values_from = Faelle
+  ) %>%
+  mutate(
+    Anteil_ambulant = `Patientenkontakte ambulant` /
+      (`Patientenkontakte ambulant` + `Stationäre Fälle`)
+  )
+
+
+personal <- data_functions_long %>%
+  filter(Funktion_Hauptkategorie %in% c(
+    "Pflegepersonal",
+    "Ärzteschaft",
+    "Administrativpersonal"
+  )) %>%
+  group_by(Kanton, Jahr, Funktion_Hauptkategorie) %>%
+  summarise(FTE = sum(FTE, na.rm = TRUE), .groups = "drop")
+
+analyse <- ambulantisierung %>%
+  inner_join(personal, by = c("Kanton", "Jahr"))
+
+
+modell_kanton <- lm(
+  FTE ~ Anteil_ambulant + Funktion_Hauptkategorie + factor(Kanton) + Jahr,
+  data = analyse
+)
+
+summary(modell_kanton)
+
+ggplot(analyse, aes(x = Anteil_ambulant, y = FTE)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", color = "black") +
+  facet_wrap(~ Funktion_Hauptkategorie, scales = "free_y") +
+  theme_minimal() +
+  labs(
+    title = "Zusammenhang zwischen Ambulantisierung und Personalbestand",
+    subtitle = "aufgeteilt nach Personalkategorie",
+    x = "Anteil ambulante Patientenkontakte",
+    y = "Personalbestand (FTE)"
+  )
+```
+
+Dieser Ansatz wird im Anhang dargestellt, da das Jahr nicht als Faktor modelliert wurde und das lineare Modell die Datenstruktur nur unzureichend abbildet. Die verwendeten Gamma-GLM-Modelle sind methodisch besser geeignet und liefern robustere Ergebnisse.
+
+## Random Forest zur Treiber-Analyse
+
+```{r}
+
+model_data_rf <- model_data %>%
+  mutate(Betriebstyp = as.factor(Betriebstyp))
+set.seed(42)
+
+# Random Forest fitten (mit 500 Bäumen)
+# Wichtig: importance = TRUE, damit wir die Wichtigkeit danach auslesen können
+rf_model <- randomForest(
+  Pflegepersonal ~ Stationäre.Fälle + Patientenkontakte.ambulant + Jahr + Betriebstyp, 
+  data = model_data_rf,
+  ntree = 500,
+  importance = TRUE
+)
+
+# Das Modell ausgeben (zeigt z.B. die erklärte Varianz an)
+print(rf_model)
+
+# Die Feature Importance als Dataframe extrahieren
+importance_df <- as.data.frame(importance(rf_model))
+importance_df$Feature <- rownames(importance_df)
+
+# Feature Importance mit ggplot2 schön visualisieren
+ggplot(importance_df, aes(x = reorder(Feature, `%IncMSE`), y = `%IncMSE`)) +
+  geom_col(fill = "#005a9b", width = 0.6) +
+  coord_flip() + 
+  theme_minimal(base_size = 14) +
+  labs(
+    title = "Feature Importance (Random Forest)",
+    subtitle = "Welche Faktoren treiben den Bedarf an Pflegepersonal am stärksten?",
+    x = "Einflussfaktor",
+    y = "Wichtigkeit (Zunahme Fehler, wenn Variable fehlt)"
+  ) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+Die Random-Forest-Analyse wird im Anhang dargestellt, da sie primär explorativen Charakter hat und weniger gut interpretierbar ist als die verwendeten GLM-Modelle.
+
+Interpretation:Die Feature-Importance-Analyse belegt, dass die Spitalstruktur (Betriebstyp) und das Volumen stationärer Fälle die stärksten Prädiktoren für den Pflegebedarf darstellen. 
+
+
